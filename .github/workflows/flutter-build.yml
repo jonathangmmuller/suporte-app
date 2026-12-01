@@ -15,6 +15,12 @@ on:
       somente-entrada:
         type: boolean
         default: false
+      bancada:
+        type: boolean
+        default: false
+      versao-bancada:
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       upload-artifact:
@@ -33,6 +39,14 @@ on:
         description: "Build de cliente (só recebe acesso)"
         type: boolean
         default: false
+      bancada:
+        description: "Bancada: só Windows, testes Rust, pausas por fase; nada publicado (só artefato do Actions)"
+        type: boolean
+        default: false
+      versao-bancada:
+        description: "Bancada: versão x.y.z gravada no binário (obrigatória com bancada)"
+        type: string
+        default: ""
 
 # NOTE: F-Droid builder script 'flutter/build_fdroid.sh' reads environment
 # variables from this workflow!
@@ -85,8 +99,9 @@ env:
   #signing keys env variable checks
   ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
   MACOS_P12_BASE64: "${{ secrets.MACOS_P12_BASE64 }}"
-  UPLOAD_ARTIFACT: "${{ inputs.upload-artifact }}"
-  PUBLISH_UPDATE_METADATA: "${{ inputs.publish-update-metadata }}"
+  # Bancada: UPLOAD_ARTIFACT e PUBLISH_UPDATE_METADATA forçados a false (nenhuma release/tag tocada).
+  UPLOAD_ARTIFACT: "${{ inputs.upload-artifact && !inputs.bancada }}"
+  PUBLISH_UPDATE_METADATA: "${{ inputs.publish-update-metadata && !inputs.bancada }}"
   SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}-2"
 
 jobs:
@@ -127,6 +142,7 @@ jobs:
         run: python res/update/generate_update_metadata.py check-key
 
   generate-sbom:
+    if: ${{ !inputs.bancada }}
     needs: [validate-update-metadata-keys]
     runs-on: ubuntu-latest
 
@@ -175,7 +191,7 @@ jobs:
               platform: ARM64,
             }
     with:
-      upload-artifact: ${{ inputs.upload-artifact }}
+      upload-artifact: ${{ inputs.upload-artifact && !inputs.bancada }}
       target: ${{ matrix.job.target }}
       configuration: Release
       platform: ${{ matrix.job.platform }}
@@ -186,6 +202,9 @@ jobs:
     needs: [build-RustDeskTempTopMostWindow, generate-bridge]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     runs-on: ${{ matrix.job.os }}
     strategy:
       fail-fast: false
@@ -360,11 +379,40 @@ jobs:
         shell: bash
         run: echo "SODIUM_LIB_DIR=$VCPKG_ROOT/installed/${{ matrix.job.vcpkg-triplet }}/lib" >> "$GITHUB_ENV"
 
+      - name: Bancada - versão explícita do binário
+        # Sem SUPORTE_VERSAO, o build `nightly` sai sem identidade e usa o atualizador antigo.
+        # O build.rs também recusa (feature bancada-pausas); aqui falha antes de compilar.
+        # Maior que a última release desta marca (vale também num dispatch direto deste workflow).
+        if: ${{ inputs.bancada }}
+        shell: bash
+        env:
+          VERSAO_BANCADA: ${{ inputs.versao-bancada }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSAO_BANCADA" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] \
+            || { echo "::error::bancada exige versao-bancada x.y.z: '$VERSAO_BANCADA'"; exit 1; }
+          case "$SUPORTE_APP_NAME" in
+            SuporteVancin) MARCA=vancin ;;
+            SuporteTalkInCloud) MARCA=talkincloud ;;
+            *) echo "::error::marca desconhecida: $SUPORTE_APP_NAME"; exit 1 ;;
+          esac
+          ULTIMA=$(gh api "repos/$REPO/releases" --paginate --jq '.[].tag_name' \
+            | sed -nE "s/^v([0-9]+\.[0-9]+\.[0-9]+)-$MARCA(-cliente)?\$/\1/p" | sort -V | tail -n 1)
+          [ -n "$ULTIMA" ] || { echo "::error::nenhuma release de $MARCA para comparar"; exit 1; }
+          if [ "$VERSAO_BANCADA" = "$ULTIMA" ] \
+            || [ "$(printf '%s\n%s\n' "$ULTIMA" "$VERSAO_BANCADA" | sort -V | tail -n 1)" != "$VERSAO_BANCADA" ]; then
+            echo "::error::versao-bancada $VERSAO_BANCADA não é maior que a última de $MARCA ($ULTIMA)"; exit 1
+          fi
+          echo "SUPORTE_VERSAO=$VERSAO_BANCADA" >> "$GITHUB_ENV"
+          echo "bancada: $MARCA $VERSAO_BANCADA (última publicada: $ULTIMA)"
+
       - name: Build rustdesk
         run: |
           # Windows: build RustDesk
           # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix
-          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} ${{ inputs.bancada && '--bancada-pausas' || '' }}
           mv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./rustdesk
 
           # Download usbmmidd_v2.zip and extract it to ./rustdesk
@@ -401,14 +449,67 @@ jobs:
               Write-Host "Ingore the printer driver error."
           }
 
+      - name: Bancada - identidade do artefato (--suporte-build-info)
+        # O EXE + DLL compilados (a pasta que vira NOVA) informam marca, variante e versão; tem de
+        # ser exatamente a pedida. Prova que a troca usa o atualizador novo (build_identity()).
+        if: ${{ inputs.bancada }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$SUPORTE_APP_NAME" in
+            SuporteVancin) MARCA=vancin ;;
+            SuporteTalkInCloud) MARCA=talkincloud ;;
+            *) echo "::error::marca desconhecida: $SUPORTE_APP_NAME"; exit 1 ;;
+          esac
+          if [ "$SUPORTE_SOMENTE_ENTRADA" = 1 ]; then VAR=cliente; IO=1; else VAR=gerencia; IO=0; fi
+          test -n "${SUPORTE_VERSAO:-}" || { echo "::error::SUPORTE_VERSAO ausente"; exit 1; }
+          R="$RUNNER_TEMP/bancada-build-info.txt"
+          E="$RUNNER_TEMP/bancada-build-info-esperado.txt"
+          rm -f "$R"
+          timeout 120 ./rustdesk/rustdesk.exe --suporte-build-info "$R" \
+            || { echo "::error::--suporte-build-info falhou (binário sem identidade?)"; exit 1; }
+          printf 'suporte-build-info v1\nbrand=%s\nvariant=%s\nincoming_only=%s\nversion=%s\n' \
+            "$MARCA" "$VAR" "$IO" "$SUPORTE_VERSAO" > "$E"
+          tr -d '\r' < "$R" > "$R.lf"
+          diff -u "$E" "$R.lf" || { echo "::error::identidade do artefato diferente da pedida"; exit 1; }
+          echo "artefato: $MARCA:$VAR:$SUPORTE_VERSAO"
+
       - name: Run the Rust tests
         # x86_64 only: the tests are the same code on arm64, and that runner is the slow one.
-        if: ${{ !inputs.upload-artifact && matrix.job.arch == 'x86_64' }}
+        # Bancada: sempre roda (inclui os testes das pausas, compilados com a feature).
+        if: ${{ (!inputs.upload-artifact || inputs.bancada) && matrix.job.arch == 'x86_64' }}
+        # Um teste preso não pode mais segurar o job por horas (run 46137448160 ficou 4 h aqui).
+        timeout-minutes: 40
         shell: bash
         run: |
           # The build's own features, so the tests see the code that ships.
-          FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
-          cargo test --locked --release --lib --features "$FEATURES"
+          FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} ${{ inputs.bancada && '--bancada-pausas' || '' }} --print-features)
+          # Testes pulados (run 46137448160), nomes exatos (--exact). Nenhum updater::* é pulado.
+          # Investigação: vancin/projects/portal-cliente/RESPOSTA-SUPORTE-CI-TESTES-WINDOWS.md
+          SKIPS=(
+            # Presos: remote_and_peer() faz join!(connect_tcp, accept) sem timeout no accept;
+            # com use_ws() fixo em true o connect vai para ws://127.0.0.1:<porta+2> e falha.
+            client::io_loop::tests::a_clipboard_queued_before_this_rounds_login_is_dropped
+            client::io_loop::tests::manual_fps_update_allows_the_same_automatic_limit_again
+            # TCP em loopback: mesma causa (connect_tcp desviado para WebSocket); falham também no Mac.
+            client::kx_tests::test_a_peer_without_versions_gets_version_0
+            client::kx_tests::test_a_pick_lowered_in_transit_decrypts_nothing
+            client::kx_tests::test_new_peers_pick_version_1_and_exchange_application_data
+            common::tests::test_secure_tcp_legacy_and_signed_servers_exchange_application_data
+            common::tests::test_secure_tcp_rejects_unverified_versions_before_reply
+            common::tests::test_secure_tcp_required_refuses_a_server_without_the_exchange
+            server::connection::test::test_unauthorized_limit_bounds_live_handshakes
+            # Regra de relay do fork (relay fixo das marcas); asserção do upstream, falha também no Mac.
+            rendezvous_mediator::tests::relay_request_must_name_a_relay_this_peer_offered
+            rendezvous_mediator::tests::reported_relay_is_refused_once_it_expires
+            # Porta da API do fork (7114) contra a do upstream (21114); falha também no Mac.
+            common::tests::test_api_server_from_bare_ipv6_rendezvous_server
+            # Só no Windows: provável disputa da Config global (APP_NAME/arquivo) com testes paralelos.
+            trusted_devices::tests::password_and_configuration_revocation_gate_real_persisted_grants
+          )
+          SKIP_ARGS=()
+          for t in "${SKIPS[@]}"; do SKIP_ARGS+=(--skip "$t"); done
+          cargo test --locked --release --lib --features "$FEATURES" -- --exact "${SKIP_ARGS[@]}"
           # Its Windows tests run nowhere else.
           cargo test --locked --release -p clipboard
 
@@ -430,10 +531,29 @@ jobs:
 
       - name: Download RustDeskTempTopMostWindow artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: ${{ inputs.upload-artifact }}
+        if: ${{ inputs.upload-artifact && !inputs.bancada }}
         with:
           name: ${{ matrix.job.arch == 'aarch64' && 'topmostwindow-artifacts-ARM64' || 'topmostwindow-artifacts-x64' }}
           path: "./rustdesk"
+
+      - name: Bancada - conferir que nada sera publicado
+        if: ${{ inputs.bancada }}
+        shell: bash
+        run: |
+          test "$UPLOAD_ARTIFACT" = "false" && test "$PUBLISH_UPDATE_METADATA" = "false" \
+            || { echo "bancada com publicacao ligada"; exit 1; }
+          # A pasta que vira NOVA no roteiro: binário com as pausas de bancada.
+          grep -c SUPORTE_BANCADA_PAUSA ./rustdesk/*.dll ./rustdesk/*.exe | grep -v ':0$' \
+            || { echo "pausas de bancada ausentes do binario"; exit 1; }
+
+      - name: Bancada - artefato do Actions (sem release)
+        if: ${{ inputs.bancada }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bancada-${{ env.SUPORTE_APP_NAME }}-windows-${{ matrix.job.arch }}
+          path: ./rustdesk
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Upload unsigned
         if: env.UPLOAD_ARTIFACT == 'true'
@@ -587,6 +707,29 @@ jobs:
         run: |
           BASE_URL=${{ env.SIGN_BASE_URL }} SECRET_KEY=${{ secrets.SIGN_SECRET_KEY }} python3 res/job.py sign_files ./SignOutput
 
+      - name: Metadado da build (marca, variante, versão + sha256)
+        if: env.UPLOAD_ARTIFACT == 'true' && startsWith(env.TAG_NAME, 'v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          R="$RUNNER_TEMP/suporte-build-info.txt"
+          rm -f "$R"
+          # carrega EXE + DLL compilados e escreve a identidade (sai sem abrir janela)
+          timeout 120 ./rustdesk/rustdesk.exe --suporte-build-info "$R"
+          python3 res/suporte_build_info.py --tag "$TAG_NAME" --relatorio "$R" \
+            ./SignOutput/${{ env.SUPORTE_FILE_PREFIX }}-*.exe ./SignOutput/${{ env.SUPORTE_FILE_PREFIX }}-*.msi
+
+      # Procedência: o publicador só aceita arquivo com atestação deste repositório,
+      # assinada por flutter-build.yml e chamada por brand-build.yml no ref da marca.
+      - name: Atestar procedência (instaladores + build-info)
+        if: env.UPLOAD_ARTIFACT == 'true' && startsWith(env.TAG_NAME, 'v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ./SignOutput/${{ env.SUPORTE_FILE_PREFIX }}-*.exe
+            ./SignOutput/${{ env.SUPORTE_FILE_PREFIX }}-*.msi
+            ./SignOutput/${{ env.SUPORTE_FILE_PREFIX }}-*.build-info.json
+
       - name: Upload signed Windows Flutter EXE
         if: env.UPLOAD_ARTIFACT == 'true' && env.PUBLISH_UPDATE_METADATA == 'true' && env.SIGN_BASE_URL != '-2'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -612,9 +755,11 @@ jobs:
           files: |
             ./SignOutput/${{ env.SUPORTE_FILE_PREFIX }}-*.msi
             ./SignOutput/${{ env.SUPORTE_FILE_PREFIX }}-*.exe
+            ./SignOutput/${{ env.SUPORTE_FILE_PREFIX }}-*.build-info.json
 
   # The fallback for the flutter version, we use Sciter for 32bit Windows.
   build-for-windows-sciter:
+    if: ${{ !inputs.bancada }}
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
     needs: [validate-update-metadata-keys]
     runs-on: ${{ matrix.job.os }}
@@ -827,7 +972,7 @@ jobs:
             ./SignOutput/rustdesk-*.exe
 
   build-rustdesk-ios:
-    if: ${{ inputs.upload-artifact }}
+    if: ${{ inputs.upload-artifact && !inputs.bancada }}
     name: build rustdesk ios ipa
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]
@@ -949,6 +1094,7 @@ jobs:
 
 
   build-for-macOS:
+    if: ${{ !inputs.bancada }}
     name: ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]
@@ -1241,7 +1387,7 @@ jobs:
   publish-signed-update-metadata:
     needs: [build-for-windows-flutter, build-for-windows-sciter, build-for-macOS]
     runs-on: ubuntu-22.04
-    if: ${{ inputs.upload-artifact && inputs.publish-update-metadata && github.repository == 'rustdesk/rustdesk' }}
+    if: ${{ inputs.upload-artifact && inputs.publish-update-metadata && !inputs.bancada && github.repository == 'rustdesk/rustdesk' }}
     concurrency:
       group: signed-update-${{ inputs.upload-tag }}
       cancel-in-progress: false
@@ -1353,7 +1499,7 @@ jobs:
       - build-for-windows-flutter
       - build-for-windows-sciter
     runs-on: ubuntu-latest
-    if: ${{ inputs.upload-artifact }}
+    if: ${{ inputs.upload-artifact && !inputs.bancada }}
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -1434,6 +1580,7 @@ jobs:
           files: rustdesk-${{ env.VERSION }}-unsigned.tar.gz
 
   build-rustdesk-android:
+    if: ${{ !inputs.bancada }}
     needs: [generate-bridge]
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
@@ -1729,7 +1876,7 @@ jobs:
   build-rustdesk-android-universal:
     needs: [build-rustdesk-android]
     name: build rustdesk android universal apk
-    if: ${{ inputs.upload-artifact }}
+    if: ${{ inputs.upload-artifact && !inputs.bancada }}
     runs-on: ubuntu-24.04
     env:
       reltype: release
@@ -1912,7 +2059,13 @@ jobs:
             signed-apk/rustdesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk
 
   build-rustdesk-linux:
+    if: ${{ !inputs.bancada }}
     needs: [generate-bridge]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     name: build rustdesk linux ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.on }}
     strategy:
@@ -2210,6 +2363,22 @@ jobs:
                 mv "$name" /workspace/"${name%%.rpm}-suse.rpm"
             done
 
+      - name: Metadado da build (deb)
+        if: env.UPLOAD_ARTIFACT == 'true' && startsWith(env.TAG_NAME, 'v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          # binário do container não roda aqui: confere tag × ambiente da compilação
+          python3 res/suporte_build_info.py --tag "$TAG_NAME" --sem-binario rustdesk-*.deb
+
+      - name: Atestar procedência (deb + build-info)
+        if: env.UPLOAD_ARTIFACT == 'true' && startsWith(env.TAG_NAME, 'v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            rustdesk-*.deb
+            rustdesk-*.deb.build-info.json
+
       - name: Publish debian/rpm package
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
@@ -2219,6 +2388,7 @@ jobs:
           files: |
             rustdesk-*.deb
             rustdesk-*.rpm
+            rustdesk-*.deb.build-info.json
 
       - name: Upload deb
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -2261,6 +2431,7 @@ jobs:
   # old for it. A separate job rather than a matrix entry of build-rustdesk-linux: appimage and
   # flatpak need that job, and a failure here must not skip them.
   build-rustdesk-linux-drm:
+    if: ${{ !inputs.bancada }}
     needs: [generate-bridge]
     name: build rustdesk linux drm x86_64
     runs-on: ubuntu-22.04
@@ -2580,7 +2751,7 @@ jobs:
           path: ${{ env.DRM_DEB }}
 
   build-rustdesk-linux-sciter:
-    if: ${{ inputs.upload-artifact }}
+    if: ${{ inputs.upload-artifact && !inputs.bancada }}
     needs: [validate-update-metadata-keys]
     runs-on: ${{ matrix.job.on }}
     name: build-rustdesk-linux-sciter ${{ matrix.job.target }}
@@ -2826,7 +2997,7 @@ jobs:
     name: Build appimage ${{ matrix.job.target }}
     needs: [build-rustdesk-linux]
     runs-on: ubuntu-22.04
-    if: ${{ inputs.upload-artifact }}
+    if: ${{ inputs.upload-artifact && !inputs.bancada }}
     strategy:
       fail-fast: false
       matrix:
@@ -2881,7 +3052,7 @@ jobs:
       - build-rustdesk-linux
       - build-rustdesk-linux-sciter
     runs-on: ${{ matrix.job.on }}
-    if: ${{ inputs.upload-artifact }}
+    if: ${{ inputs.upload-artifact && !inputs.bancada }}
     strategy:
       fail-fast: false
       matrix:

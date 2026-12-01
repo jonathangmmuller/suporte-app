@@ -3493,6 +3493,10 @@ fn get_directory_size_kb(path: &str) -> u64 {
 }
 
 pub fn update_me(debug: bool) -> ResultType<()> {
+    // App de suporte: troca com volta garantida (ver `updater/troca.rs`).
+    if crate::updater::portal::build_identity().is_some() {
+        return update_me_suporte(debug);
+    }
     let app_name = crate::get_app_name();
     let src_exe = std::env::current_exe()?.to_string_lossy().to_string();
     let (subkey, path, _, exe) = get_install_info();
@@ -3721,6 +3725,354 @@ taskkill /F /IM {app_name}.exe{filter}
     std::thread::sleep(std::time::Duration::from_millis(2000));
     log::info!("Update completed.");
 
+    Ok(())
+}
+
+/// Atualização do app de suporte: monta e confere a nova instalação ao lado da atual, só
+/// então para o serviço e troca as pastas; se a nova não subir, volta a anterior. Uma guarda
+/// fora deste processo e duas tarefas SYSTEM ("ao iniciar" e "a cada minuto") recuperam se a
+/// troca for interrompida, até o serviço ficar RUNNING. Só atualiza com a instalação, a
+/// pasta-mãe e os ancestrais protegidos (`troca::acl`). ID, senha permanente e configuração
+/// ficam no perfil do serviço e não são tocados.
+fn update_me_suporte(debug: bool) -> ResultType<()> {
+    use crate::updater::troca::{
+        self, acl, Caminhos, Momento, Preparo, Resultado, SistemaWindows, Tempos,
+    };
+    use std::os::windows::fs::OpenOptionsExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED: u32 = 0x0000_0008;
+    const NEW_GROUP: u32 = 0x0000_0200;
+    const BREAKAWAY: u32 = 0x0100_0000;
+
+    let app_name = crate::get_app_name();
+    let src_exe = std::env::current_exe()?;
+    let (subkey, path, _, exe) = get_install_info();
+    if std::fs::metadata(&exe).is_err() {
+        bail!("{} is not installed.", &app_name);
+    }
+    let is_msi = is_msi_installed().ok();
+    let reg_msi_key = get_reg_msi_key(&subkey, is_msi)?;
+    let app_exe_name = format!("{}.exe", &app_name);
+    // Scripts SYSTEM, trava e marcador fora da pasta de programas, em pasta protegida.
+    let base = PathBuf::from(
+        std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()),
+    )
+    .join(&app_name);
+    let c = Caminhos::de(Path::new(&path), &base.join("atualizacao"));
+    let cadeia = |p: &Path, estritos: usize| -> ResultType<()> {
+        acl::conferir_cadeia(p, estritos, &mut acl::ler_descritor).map_err(|e| {
+            log::error!("[portal-update] pasta não protegida, não atualizo: {e}");
+            anyhow!("pasta não protegida: {e}")
+        })
+    };
+    // Instalação e pasta-mãe: só SYSTEM/Administradores/TrustedInstaller gravam; ancestrais:
+    // ninguém mais apaga, renomeia nem troca permissões; sem reparse points.
+    cadeia(&c.atual, 2)?;
+    let origem = src_exe
+        .parent()
+        .ok_or(anyhow!("Can't get parent directory of {:?}", src_exe))?
+        .to_owned();
+    if origem.starts_with(&c.atual) {
+        bail!("a versão nova precisa rodar de fora da instalação: {:?}", origem);
+    }
+    let exe_origem = src_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(anyhow!("Can't get file name of {:?}", src_exe))?
+        .to_owned();
+    // O EXE montado tem de ser exatamente esta build (marca, variante e versão).
+    let esperado = crate::updater::portal::parse_build_info(&crate::updater::portal::build_info_text(
+        crate::updater::portal::build_identity().as_ref(),
+        config::is_incoming_only(),
+    )?)?
+    .esperado();
+    let tarefa = format!("{app_name}-recuperar-atualizacao");
+    let tarefa_minuto = format!("{tarefa}-minuto");
+    // `religar`: só o `recuperar.bat manual` cria (R5); sai com as outras.
+    let tarefa_religar = format!("{tarefa}-religar");
+    let fixas = [tarefa.as_str(), tarefa_minuto.as_str()];
+    let tarefas = [tarefa.as_str(), tarefa_minuto.as_str(), tarefa_religar.as_str()];
+    let schtasks = |args: &[&str]| {
+        std::process::Command::new("schtasks")
+            .args(args)
+            .creation_flags(NO_WINDOW)
+            .output()
+    };
+    let apagar_tarefas = || {
+        for t in tarefas {
+            let _ = schtasks(&["/Delete", "/F", "/TN", t]);
+        }
+    };
+
+    // Cadeia de `%ProgramData%\<App>\atualizacao` conferida ANTES de ler marcadores ou apagar
+    // restos; trava; fase (troca iniciada = recusa; preparação incompleta/concluída =
+    // descarte). Trava segurada até o fim: `recuperar.bat` (guarda/tarefas) sai com 3 sem
+    // tocar em nada enquanto este processo vive.
+    let mut apagar_tarefas_mut = || apagar_tarefas();
+    let _trava = troca::abrir_troca(
+        &c,
+        &app_exe_name,
+        &mut troca::Abrir {
+            ler: &mut acl::ler_descritor,
+            criar: &mut acl::criar_pasta_protegida,
+            travar: &mut |p: &Path| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .share_mode(0)
+                    .open(p)
+            },
+            apagar_tarefas: &mut apagar_tarefas_mut,
+        },
+    )?;
+    // Bancada (R6, item 2): vazia fora do build com a feature `bancada-pausas`.
+    troca::ponto_bancada("antes_preparar");
+
+    // Janela e bandeja (como no upstream); voltam no fim, qualquer que seja o resultado.
+    let main_window_pids =
+        crate::platform::get_pids_of_process_with_args::<_, &str>(&app_exe_name, &[]);
+    let main_window_sessions = main_window_pids
+        .iter()
+        .map(|pid| get_session_id_of_process(pid.as_u32()))
+        .flatten()
+        .collect::<Vec<_>>();
+    let tray_pids = crate::platform::get_pids_of_process_with_args(&app_exe_name, &["--tray"]);
+    let tray_sessions = tray_pids
+        .iter()
+        .map(|pid| get_session_id_of_process(pid.as_u32()))
+        .flatten()
+        .collect::<Vec<_>>();
+    let is_service_running = is_self_service_running();
+    let is_printer_installed = remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
+
+    let extras = vec![(
+        PathBuf::from(win_topmost_window::ORIGIN_PROCESS_EXE),
+        win_topmost_window::INJECTED_PROCESS_EXE.to_owned(),
+    )];
+    let remover: Vec<&str> = if is_msi.unwrap_or(true) && crate::is_custom_client() {
+        vec!["meta.toml"]
+    } else {
+        vec![]
+    };
+    let preparo = Preparo {
+        origem: &origem,
+        exe_origem: &exe_origem,
+        exe_destino: &app_exe_name,
+        extras: &extras,
+        remover: &remover,
+        criar_novo: acl::criar_pasta_protegida,
+    };
+    let relatorio = std::env::temp_dir().join(format!("{app_name}-build-info-{}.txt", std::process::id()));
+    let mut validar = |novo_exe: &Path| {
+        troca::validar_exe(novo_exe, &relatorio, &esperado, Duration::from_secs(60))
+    };
+    let recuperar = c.troca.join(troca::SCRIPT_RECUPERAR);
+    let guarda = c.troca.join(troca::SCRIPT_GUARDA);
+    let texto_recuperar = troca::script_recuperar(
+        &c,
+        &app_name,
+        win_topmost_window::INJECTED_PROCESS_EXE,
+        &troca::Tarefas {
+            fixas: &fixas,
+            religar: &tarefa_religar,
+        },
+        &Tempos::PADRAO,
+    )?;
+    let texto_guarda = troca::script_guarda(&c, std::process::id(), 240)?;
+    let hash = |t: &str| -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(t.as_bytes()).into()
+    };
+    let (hash_recuperar, hash_guarda) = (hash(&texto_recuperar), hash(&texto_guarda));
+    // Scripts que rodam como SYSTEM: o que está no disco é o que geramos, em pasta protegida.
+    let conferir_scripts = || -> ResultType<()> {
+        for (p, h) in [(&recuperar, &hash_recuperar), (&guarda, &hash_guarda)] {
+            cadeia(p, 2)?;
+            if troca::sha256_arquivo(p)? != *h {
+                bail!("{:?} diferente do gerado", p);
+            }
+        }
+        Ok(())
+    };
+    let mut conferir = |m: Momento| -> ResultType<()> {
+        cadeia(&c.atual, 2)?;
+        cadeia(&c.novo, 2)?;
+        cadeia(&c.troca, 1)?;
+        if m == Momento::AntesDeTrocar {
+            conferir_scripts()?;
+        }
+        Ok(())
+    };
+    let mut kill_ui = Some((main_window_pids, tray_pids));
+    let mut antes_de_parar = || -> ResultType<()> {
+        troca::ponto_bancada("antes_scripts");
+        for (p, t) in [(&recuperar, &texto_recuperar), (&guarda, &texto_guarda)] {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p)?;
+            f.write_all(t.as_bytes())?;
+            f.sync_all()?;
+        }
+        conferir_scripts()?;
+        let recuperar_s = recuperar.to_str().ok_or(anyhow!("caminho inválido"))?;
+        let guarda_s = guarda.to_str().ok_or(anyhow!("caminho inválido"))?;
+        // Reinício no meio da troca e recuperação pendente: as duas rodam o mesmo script como
+        // SYSTEM (serializadas pela trava) até o serviço ficar RUNNING.
+        let tr = format!("\"{recuperar_s}\"");
+        troca::ponto_bancada("antes_tarefas");
+        for (tn, quando) in [
+            (tarefa.as_str(), &["/SC", "ONSTART"][..]),
+            (tarefa_minuto.as_str(), &["/SC", "MINUTE", "/MO", "1"][..]),
+        ] {
+            let mut args = vec!["/Create", "/F", "/RU", "SYSTEM", "/RL", "HIGHEST"];
+            args.extend_from_slice(quando);
+            args.extend_from_slice(&["/TN", tn, "/TR", tr.as_str()]);
+            let out = schtasks(&args);
+            if !matches!(out, Ok(ref o) if o.status.success()) {
+                apagar_tarefas();
+                bail!(
+                    "tarefa de recuperação {tn} não criada: {}",
+                    out.map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                        .unwrap_or_else(|e| e.to_string())
+                );
+            }
+        }
+        // Guarda fora deste processo (sobrevive a ele; só age depois que ele sair).
+        troca::ponto_bancada("antes_guarda");
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.raw_arg(format!("/d /c \"\"{guarda_s}\"\""));
+        let filho = cmd
+            .creation_flags(NO_WINDOW | DETACHED | NEW_GROUP | BREAKAWAY)
+            .spawn()
+            .or_else(|_| {
+                std::process::Command::new("cmd")
+                    .raw_arg(format!("/d /c \"\"{guarda_s}\"\""))
+                    .creation_flags(NO_WINDOW | DETACHED | NEW_GROUP)
+                    .spawn()
+            });
+        if let Err(e) = filho {
+            apagar_tarefas();
+            bail!("guarda não iniciada: {e}");
+        }
+        // Só agora (tudo pronto) fecha janela e bandeja da versão atual.
+        if let Some((w, t)) = kill_ui.take() {
+            allow_err!(kill_process_by_pids(&app_exe_name, w));
+            allow_err!(kill_process_by_pids(&app_exe_name, t));
+        }
+        Ok(())
+    };
+    let mut sistema = SistemaWindows {
+        servico: app_name.clone(),
+        imagens: vec![
+            app_exe_name.clone(),
+            win_topmost_window::INJECTED_PROCESS_EXE.to_owned(),
+        ],
+        tarefas: tarefas.iter().map(|t| t.to_string()).collect(),
+    };
+
+    let _restore_session_guard = {
+        let exe = exe.clone();
+        crate::common::SimpleCallOnReturn {
+            b: true,
+            f: Box::new(move || {
+                let is_root = is_root();
+                for s in tray_sessions.clone().into_iter().filter(|s| *s != 0) {
+                    if is_root {
+                        allow_err!(run_exe_in_session(&exe, vec!["--tray"], s, true));
+                    } else {
+                        allow_err!(run_exe_direct(&exe, vec!["--tray"], false));
+                        break;
+                    }
+                }
+                if !main_window_sessions.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
+                }
+                for s in main_window_sessions.clone().into_iter().filter(|s| *s != 0) {
+                    if is_root {
+                        allow_err!(run_exe_in_session(&exe, vec![], s, true));
+                    } else {
+                        allow_err!(run_exe_direct(&exe, vec![], false));
+                        break;
+                    }
+                }
+            }),
+        }
+    };
+
+    let r = troca::atualizar(
+        &c,
+        &preparo,
+        &mut troca::copiar_arquivo,
+        &mut conferir,
+        &mut validar,
+        &mut antes_de_parar,
+        &mut sistema,
+        is_service_running,
+        &Tempos::PADRAO,
+    );
+    let _ = std::fs::remove_file(&relatorio);
+    log::info!("[portal-update] resultado da troca: {:?}", r);
+    // Consistente = nada a recuperar e, se o serviço rodava antes, RUNNING confirmado.
+    // As tarefas só saem com `concluido` gravado e conferido.
+    if r.consistente() {
+        troca::ponto_bancada("antes_concluido");
+        match std::fs::write(c.concluido(), "ok").and_then(|_| std::fs::read(c.concluido())) {
+            Ok(b) if b == b"ok" => apagar_tarefas(),
+            Ok(_) | Err(_) => {
+                log::error!("[portal-update] não gravei {:?}; tarefas mantidas", c.concluido())
+            }
+        }
+    }
+    match r {
+        Resultado::Atualizado => {}
+        Resultado::NaoTrocado(m) | Resultado::Revertido(m) => bail!("atualização não aplicada: {m}"),
+        // Sem `concluido`: a guarda roda `recuperar.bat` assim que este processo sair.
+        Resultado::Critico(m) => bail!("troca inconsistente, recuperação a cargo da guarda: {m}"),
+    }
+
+    // Registro do Windows e impressora: melhor esforço, com o serviço já rodando a nova.
+    let version = crate::VERSION.replace("-", ".");
+    let mut v = crate::VERSION.split('.');
+    let (major, minor, build) = (
+        v.next().unwrap_or("0"),
+        v.next().unwrap_or("0"),
+        v.next().unwrap_or("0"),
+    );
+    let display_icon = get_custom_icon("", &exe).unwrap_or(exe.to_string());
+    let reg_display_icon = if is_msi.unwrap_or(false) {
+        "".to_owned()
+    } else {
+        format!("reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"")
+    };
+    let reg_msi = reg_msi_key
+        .map(|k| format!("reg add {k} /f /v DisplayVersion /t REG_SZ /d \"{version}\""))
+        .unwrap_or_default();
+    let src = src_exe.to_string_lossy();
+    let printer = if is_printer_installed {
+        format!("\"{src}\" --uninstall-remote-printer\n\"{src}\" --install-remote-printer")
+    } else {
+        "".to_owned()
+    };
+    let cmds = format!(
+        "
+chcp 65001
+{reg_display_icon}
+reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
+reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
+reg add {subkey} /f /v VersionMajor /t REG_DWORD /d {major}
+reg add {subkey} /f /v VersionMinor /t REG_DWORD /d {minor}
+reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {build}
+reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
+{reg_msi}
+{printer}
+",
+        build_date = crate::BUILD_DATE,
+        size = get_directory_size_kb(&path),
+    );
+    if let Err(e) = run_cmds(cmds, debug, "update") {
+        log::warn!("[portal-update] registro/impressora: {}", e);
+    }
+    log::info!("Update completed.");
     Ok(())
 }
 
