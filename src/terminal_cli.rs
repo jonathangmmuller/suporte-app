@@ -10,12 +10,8 @@
 
 use crate::client::{Data, Interface, QualityStatus, VideoHandler};
 use crate::ui_session_interface::{io_loop, InvokeUiSession, Session};
-use hbb_common::{
-    config::LocalConfig,
-    log,
-    message_proto::*,
-    rendezvous_proto::ConnType,
-};
+use base::message_proto::*;
+use hbb_common::{config::LocalConfig, log, rendezvous_proto::ConnType};
 use std::{
     io::{BufRead, Write},
     sync::{
