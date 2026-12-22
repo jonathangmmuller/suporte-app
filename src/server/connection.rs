@@ -3009,6 +3009,8 @@ impl Connection {
             if self.terminal
                 && lr.os_login.username.trim().is_empty()
                 && crate::platform::is_prelogin()
+                // Suporte: com o app instalado o terminal sai como SYSTEM, sem precisar de sessão.
+                && !(SUPORTE_TERMINAL_COMO_SYSTEM && crate::platform::is_installed())
             {
                 self.send_login_error(
                     "No active console user logged on, please connect and logon first.",
