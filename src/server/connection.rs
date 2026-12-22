@@ -213,6 +213,9 @@ lazy_static::lazy_static! {
 
 #[cfg(target_os = "windows")]
 const TERMINAL_OS_LOGIN_FAILED_MSG: &str = "Incorrect username or password.";
+/// Suporte: terminal como SYSTEM no Windows instalado, sem credencial do Windows.
+#[cfg(target_os = "windows")]
+const SUPORTE_TERMINAL_COMO_SYSTEM: bool = true;
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -4155,6 +4158,13 @@ impl Connection {
     // Note: Only local and domain users are supported, Microsoft account (online account) not supported for now.
     #[cfg(target_os = "windows")]
     fn fill_terminal_user_token(&mut self, username: &str, password: &str) -> Option<&'static str> {
+        // Suporte Vancin/TalkInCloud: com o app instalado, o serviço roda como SYSTEM e o
+        // terminal sai como SYSTEM, sem pedir credencial do Windows. Quem chega aqui já passou
+        // pela senha do app ou pelo aceite do cliente, que dão o mesmo poder pela tela (UAC).
+        if SUPORTE_TERMINAL_COMO_SYSTEM && crate::platform::is_installed() {
+            self.terminal_user_token = Some(TerminalUserToken::SelfUser);
+            return None;
+        }
         // No need to check if the password is empty.
         if !username.is_empty() {
             return self.handle_administrator_check(username, password);

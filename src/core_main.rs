@@ -109,6 +109,11 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         i += 1;
     }
+    // Suporte: terminal remoto sem janela (ver src/terminal_cli.rs).
+    if args.first().map(|a| a == "--terminal-cli").unwrap_or(false) {
+        let codigo = crate::terminal_cli::run(&args[1..]);
+        std::process::exit(codigo);
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]
